@@ -1,0 +1,228 @@
+%%writefile Main.java
+import java.util.*;
+import java.util.concurrent.*;
+import java.util.concurrent.atomic.*;
+import java.util.concurrent.locks.*;
+
+/**
+ * Concurrent in-memory key-value store implemented with a ReentrantReadWriteLock.
+ */
+class KeyValueStore<K, V> {
+    private final Map<K, V> map = new HashMap<>();
+    private final ReadWriteLock rw = new ReentrantReadWriteLock();
+
+    public void put(K key, V value) {
+        Lock w = rw.writeLock();
+        w.lock();
+        try {
+            map.put(key, value);
+        } finally {
+            w.unlock();
+        }
+    }
+
+    public V get(K key) {
+        Lock r = rw.readLock();
+        r.lock();
+        try {
+            return map.get(key);
+        } finally {
+            r.unlock();
+        }
+    }
+
+    public V delete(K key) {
+        Lock w = rw.writeLock();
+        w.lock();
+        try {
+            return map.remove(key);
+        } finally {
+            w.unlock();
+        }
+    }
+
+    public int size() {
+        Lock r = rw.readLock();
+        r.lock();
+        try {
+            return map.size();
+        } finally {
+            r.unlock();
+        }
+    }
+
+    public Map<K, V> snapshot() {
+        Lock r = rw.readLock();
+        r.lock();
+        try {
+            return new HashMap<>(map);
+        } finally {
+            r.unlock();
+        }
+    }
+}
+
+/**
+ * Test harness to stress-test KeyValueStore under concurrency.
+ */
+public class Main {
+    // test parameters
+    private static final int NUM_KEYS = 100;           // number of different keys
+    private static final int NUM_WRITERS = 8;
+    private static final int NUM_READERS = 32;
+    private static final int TEST_SECONDS = 6;         // how long to run the stress test
+    private static final int OPS_PER_WRITE = 2000;     // used for generating many values
+
+    public static void main(String[] args) throws Exception {
+        System.out.println("Starting concurrent key-value store test...");
+
+        KeyValueStore<String, String> store = new KeyValueStore<>();
+
+        // history: for each key, the set of values that have ever been written by writers.
+        // We use ConcurrentHashMap + ConcurrentHashMap.newKeySet() for thread-safety.
+        Map<String, Set<String>> history = new ConcurrentHashMap<>();
+        for (int i = 0; i < NUM_KEYS; i++) {
+            history.put(keyOf(i), ConcurrentHashMap.newKeySet());
+        }
+
+        AtomicBoolean stop = new AtomicBoolean(false);
+        AtomicBoolean integrityViolated = new AtomicBoolean(false);
+
+        AtomicLong totalReads = new AtomicLong();
+        AtomicLong totalWrites = new AtomicLong();
+        AtomicLong totalDeletes = new AtomicLong();
+
+        ExecutorService writers = Executors.newFixedThreadPool(NUM_WRITERS);
+        ExecutorService readers = Executors.newFixedThreadPool(NUM_READERS);
+
+        CountDownLatch startLatch = new CountDownLatch(1);
+
+        // Writer tasks: randomly put or delete keys
+        for (int w = 0; w < NUM_WRITERS; w++) {
+            final int writerId = w;
+            writers.submit(() -> {
+                try {
+                    startLatch.await();
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                    return;
+                }
+                ThreadLocalRandom rnd = ThreadLocalRandom.current();
+                int counter = 0;
+                while (!stop.get()) {
+                    int k = rnd.nextInt(NUM_KEYS);
+                    String key = keyOf(k);
+
+                    // Choose operation: mostly puts, some deletes
+                    if (rnd.nextDouble() < 0.85) { // put
+                        String value = "v-w" + writerId + "-c" + counter++;
+                        // record into history BEFORE publishing to the store to avoid a reader seeing a value
+                        // that we haven't recorded yet (so the check won't be a false positive).
+                        history.get(key).add(value);
+                        store.put(key, value);
+                        totalWrites.incrementAndGet();
+                    } else { // delete
+                        store.delete(key);
+                        // record deletion as a special marker? We don't record deletes in history because readers
+                        // reading null are allowed. Only non-null returns must match history.
+                        totalDeletes.incrementAndGet();
+                    }
+
+                    // small pause to vary interleaving
+                    if ((counter & 0x3F) == 0) {
+                        Thread.yield();
+                    }
+                }
+            });
+        }
+
+        // Reader tasks: continuously read random keys and verify returned values are in history
+        for (int r = 0; r < NUM_READERS; r++) {
+            readers.submit(() -> {
+                try {
+                    startLatch.await();
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                    return;
+                }
+                ThreadLocalRandom rnd = ThreadLocalRandom.current();
+                while (!stop.get()) {
+                    int k = rnd.nextInt(NUM_KEYS);
+                    String key = keyOf(k);
+                    String val = store.get(key);
+                    totalReads.incrementAndGet();
+
+                    if (val != null) {
+                        // The value must be one that a writer has previously produced for this key.
+                        // If not present in history, we consider it an integrity violation.
+                        Set<String> histSet = history.get(key);
+                        if (histSet == null || !histSet.contains(val)) {
+                            System.err.println("INTEGRITY VIOLATION: read value '" + val + "' for key " + key
+                                    + " but history does not contain it. Snapshot: " + store.snapshot());
+                            integrityViolated.set(true);
+                            stop.set(true);
+                            break;
+                        }
+                    }
+                    // occasional small sleep to allow writers to run
+                    if ((totalReads.get() & 0xFF) == 0) {
+                        Thread.yield();
+                    }
+                }
+            });
+        }
+
+        // start all threads
+        long t0 = System.currentTimeMillis();
+        startLatch.countDown();
+
+        // sleep TEST_SECONDS, then request stop
+        TimeUnit.SECONDS.sleep(TEST_SECONDS);
+        stop.set(true);
+
+        // shutdown executors and wait
+        writers.shutdown();
+        readers.shutdown();
+        boolean wTerm = writers.awaitTermination(5, TimeUnit.SECONDS);
+        boolean rTerm = readers.awaitTermination(5, TimeUnit.SECONDS);
+        long t1 = System.currentTimeMillis();
+
+        System.out.println("Writers terminated: " + wTerm + ", Readers terminated: " + rTerm);
+        System.out.println("Elapsed time (ms): " + (t1 - t0));
+        System.out.println("Total reads: " + totalReads.get());
+        System.out.println("Total writes: " + totalWrites.get());
+        System.out.println("Total deletes: " + totalDeletes.get());
+        System.out.println("Final store size: " + store.size());
+
+        if (integrityViolated.get()) {
+            System.err.println("Test FAILED: integrity violations detected.");
+            System.exit(2);
+        } else {
+            // Additional sanity check: ensure every non-null value in final snapshot is in history.
+            Map<String, String> snap = store.snapshot();
+            boolean ok = true;
+            for (Map.Entry<String, String> e : snap.entrySet()) {
+                String key = e.getKey();
+                String val = e.getValue();
+                if (val != null && !history.get(key).contains(val)) {
+                    System.err.println("SANITY FAILURE: final snapshot contains value not in history: " + key + " -> " + val);
+                    ok = false;
+                    break;
+                }
+            }
+            if (!ok) {
+                System.err.println("Test FAILED: snapshot sanity check failed.");
+                System.exit(3);
+            } else {
+                System.out.println("Test PASSED: no integrity violations observed.");
+                System.exit(0);
+            }
+        }
+    }
+
+    private static String keyOf(int i) {
+        return "key-" + i;
+    }
+}
+
+
